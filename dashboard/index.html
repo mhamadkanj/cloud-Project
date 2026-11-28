@@ -72,6 +72,20 @@
   .pipe { margin-top: 20px; font-family: var(--mono); font-size: 11px; color: var(--muted); display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
   .pipe span { border: 1px solid var(--line); padding: 3px 8px; border-radius: 6px; }
   .empty { color: var(--muted); padding: 40px 0; text-align: center; }
+  .health { display: grid; grid-template-columns: repeat(2, 1fr); gap: 8px; margin: 12px 0 20px; }
+  .tile { border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; }
+  .tile .n { font-family: var(--mono); font-size: 24px; }
+  .tile .t { font-size: 12px; color: var(--muted); }
+  .tile.warn .n { color: var(--dirty); }
+  .rej { font-size: 12px; color: var(--muted); border-left: 2px solid var(--dirty); padding: 4px 10px; margin-top: 6px; }
+  .rej b { color: var(--text); font-weight: 500; }
+  .allruns { margin-top: 20px; }
+  .allruns svg { width: 100%; height: 230px; display: block; margin-top: 10px; }
+  .allruns .bar { cursor: pointer; }
+  details.howto { margin-top: 20px; }
+  details.howto summary { cursor: pointer; font-family: var(--mono); font-size: 13px; letter-spacing: .1em; color: var(--accent); }
+  details.howto ol { margin: 14px 0 0 20px; display: grid; gap: 8px; color: var(--muted); }
+  details.howto ol b { color: var(--text); }
 </style>
 </head>
 <body>
@@ -91,8 +105,14 @@
     <main>
       <section class="panel hero" id="hero"><div class="empty">Waiting for the first forecast… upload a CSV to <code>input/</code>.</div></section>
       <section class="kpis" id="kpis"></section>
+      <section class="panel allruns">
+        <div class="label">All recent runs · predicted vs real CO₂ saving</div>
+        <div id="allruns"></div>
+      </section>
     </main>
     <aside class="panel">
+      <div class="label">Pipeline health</div>
+      <div id="health" style="margin-bottom:20px;"><div class="empty">checking…</div></div>
       <div class="label">Live feed · newest first</div>
       <div class="feed" id="feed"></div>
     </aside>
@@ -101,12 +121,27 @@
   <div class="pipe">
     <span>input/</span>→<span>Event Grid</span>→<span>dispatcher</span>→<span>queue</span>→<span>worker</span>→<span>API (Container App)</span>→<span>Cosmos DB</span>→<span>/api/recent</span>→<span>this page</span>
   </div>
+
+  <details class="howto panel">
+    <summary>HOW TO READ THIS PAGE</summary>
+    <ol>
+      <li><b>Headline:</b> when to start a 2-hour job in the next 12 hours, and the CO₂ saving the model expects.</li>
+      <li><b>Badge:</b> green ✓ if the real 2024 data confirms the advice, red ✗ if waiting was actually worse.</li>
+      <li><b>Carbon strip:</b> one cell per hour, green = clean, red = dirty; the white outline is the advised window.</li>
+      <li><b>Chart:</b> blue = predicted CO₂, white dashed = what really happened (RTE), shaded = advised window.</li>
+      <li><b>Key numbers:</b> files processed, average predicted and real saving, how often the advice was right, model speed.</li>
+      <li><b>All recent runs:</b> one pair of bars per file: blue = predicted saving, green/red = real saving. Click a pair to open it.</li>
+      <li><b>Pipeline health:</b> files refused by the checks (with the reason), messages waiting, and messages in the poison queue after 5 failures.</li>
+      <li><b>Live dot:</b> the page asks for new results every 30 seconds; red means the API cannot be reached.</li>
+    </ol>
+  </details>
 </div>
 
 <script>
 // API address: default is our Function App; "?api=..." overrides it (used for local testing).
 const API = new URLSearchParams(location.search).get("api") ||
   "https://func-carbonsched-ckaxdgh3hcfnhpfw.francecentral-01.azurewebsites.net/api/recent?n=20";
+const STATUS = new URLSearchParams(location.search).get("status") || API.replace(/\/recent.*$/, "/status");
 const REFRESH_S = 30;
 
 let runs = [], selectedId = null, knownIds = new Set(), lastOk = null, tick = 0;
@@ -144,10 +179,33 @@ async function load() {
     $("dot").classList.add("off");
     $("status").textContent = "API unreachable · " + e.message;
   }
+  loadHealth();
+}
+
+async function loadHealth() {
+  try {
+    const r = await fetch(STATUS, { cache: "no-store" });
+    if (!r.ok) throw new Error("HTTP " + r.status);
+    renderHealth(await r.json());
+  } catch (e) {
+    $("health").replaceChildren(el("div", "empty", "health unavailable · " + e.message));
+  }
+}
+
+function renderHealth(st) {
+  const h = $("health"); h.replaceChildren();
+  const grid = el("div", "health");
+  const tile = (n, t, warn) => { const d = el("div", "tile" + (warn ? " warn" : "")); d.append(el("div", "n", String(n)), el("div", "t", t)); return d; };
+  grid.append(tile(runs.length, "results shown"), tile(st.rejected_count, "files rejected", st.rejected_count > 0),
+              tile(st.waiting, "waiting in queue"), tile(st.poison, "in poison queue", st.poison > 0));
+  h.append(grid);
+  for (const r of (st.rejected || []).slice(0, 3)) {
+    const d = el("div", "rej"); d.append(el("b", null, r.file), " · " + (r.reason || "no reason") + " · " + ago(r.at)); h.append(d);
+  }
 }
 
 function render(fresh = []) {
-  renderFeed(fresh); renderKpis();
+  renderFeed(fresh); renderKpis(); renderAllRuns();
   const run = runs.find((d) => d.id === selectedId);
   if (run) renderHero(run);
 }
@@ -205,6 +263,27 @@ function svgChart(d, lo, hi, bestIdx) {
   return `<svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="none">${grid}${band}
     <polyline points="${path(d.forecast_co2)}" fill="none" stroke="#7fd1ff" stroke-width="2.5" class="draw"/>${dots(d.forecast_co2, "#7fd1ff")}${actual}
     <text x="${W - P}" y="${P - 14}" fill="#7d8f88" font-size="10" text-anchor="end" font-family="monospace">g CO₂ / kWh</text></svg>`;
+}
+
+function renderAllRuns() {
+  const box = $("allruns");
+  const list = runs.slice().reverse();          // oldest left, newest right
+  if (!list.length) { box.replaceChildren(el("div", "empty", "No run yet")); return; }
+  const W = 800, H = 230, P = 36, base = H - 46;
+  const vals = list.flatMap((d) => [d.co2_saved_pct, d.actual_saved_pct]).filter((v) => v != null);
+  const top = Math.max(10, ...vals), bot = Math.min(0, ...vals);
+  const y = (v) => P + (top - v) / (top - bot) * (base - P);
+  const slot = (W - 2 * P) / list.length, bw = Math.min(28, slot / 3);
+  let g = `<line x1="${P}" x2="${W - P}" y1="${y(0)}" y2="${y(0)}" stroke="#55605a"/><text x="${P - 6}" y="${y(0) + 4}" fill="#7d8f88" font-size="11" text-anchor="end" font-family="monospace">0 %</text>`;
+  list.forEach((d, i) => {
+    const cx = P + slot * (i + 0.5), p = d.co2_saved_pct, a = d.actual_saved_pct;
+    const bar = (v, x, c) => v == null ? "" : `<rect x="${x}" y="${Math.min(y(v), y(0))}" width="${bw}" height="${Math.max(2, Math.abs(y(v) - y(0)))}" fill="${c}" rx="3"><title>${v.toFixed(1)} %</title></rect>`;
+    const sel = d.id === selectedId ? `<rect x="${cx - slot / 2 + 2}" y="${P - 10}" width="${slot - 4}" height="${base - P + 20}" fill="rgba(127,209,255,.07)" rx="6"/>` : "";
+    g += `<g class="bar" data-i="${i}">${sel}${bar(p, cx - bw - 2, "#7fd1ff")}${bar(a, cx + 2, a != null && a < 0 ? "#ff6b4a" : "#3ddc97")}<text x="${cx}" y="${H - 22}" fill="#7d8f88" font-size="11" text-anchor="middle" font-family="monospace">${fmtDay(d.forecast_times[0]).replace(/ \d{4}$/, "")}</text></g>`;
+  });
+  g += `<text x="${W - P}" y="${H - 4}" fill="#7d8f88" font-size="11" text-anchor="end" font-family="monospace">blue = predicted · green/red = real</text>`;
+  box.innerHTML = `<svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="none">${g}</svg>`;
+  box.querySelectorAll(".bar").forEach((n) => n.onclick = () => { selectedId = list[+n.dataset.i].id; render(); });
 }
 
 function renderKpis() {

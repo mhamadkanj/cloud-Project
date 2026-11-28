@@ -4,6 +4,7 @@ dispatcher  Event Grid (BlobCreated on input/) -> validate -> queue message, or 
 worker      Queue trigger (inference-requests) -> call the API -> output/ JSON + Cosmos DB upsert
             5 failed attempts -> message moved to inference-requests-poison (host.json)
 recent      HTTP GET /api/recent -> last forecasts from Cosmos DB, for the dashboard
+status      HTTP GET /api/status -> pipeline health: rejected files, queue and poison counts
 
 Authentication: the Function App's managed identity (DefaultAzureCredential).
 No key or connection string in the code; settings come from app settings:
@@ -13,10 +14,12 @@ No key or connection string in the code; settings come from app settings:
 import json
 import logging
 import os
+from datetime import datetime, timezone
 from functools import lru_cache
 
 import azure.functions as func
 import requests
+from azure.core.exceptions import ResourceNotFoundError
 from azure.cosmos import CosmosClient
 from azure.identity import DefaultAzureCredential
 from azure.storage.blob import BlobServiceClient, ContentSettings
@@ -26,6 +29,7 @@ from pipeline import load_actuals, make_item, validate_csv
 
 INPUT, OUTPUT, REJECTED = "input", "output", "rejected"
 QUEUE_NAME = "inference-requests"
+POISON_NAME = QUEUE_NAME + "-poison"
 
 app = func.FunctionApp()
 
@@ -134,3 +138,25 @@ def recent(req: func.HttpRequest) -> func.HttpResponse:
         for key in [k for k in item if k.startswith("_")]:
             item.pop(key)
     return func.HttpResponse(json.dumps(items), mimetype="application/json")
+
+
+# ---------- 4. status ----------
+def queue_length(name: str) -> int:
+    account = os.environ["STORAGE_ACCOUNT_NAME"]
+    client = QueueClient(f"https://{account}.queue.core.windows.net", name, credential=credential())
+    try:
+        return client.get_queue_properties().approximate_message_count or 0
+    except ResourceNotFoundError:  # the poison queue exists only after a first failure
+        return 0
+
+
+@app.function_name("status")
+@app.route(route="status", methods=["GET"], auth_level=func.AuthLevel.ANONYMOUS)
+def status(req: func.HttpRequest) -> func.HttpResponse:
+    rejected = [{"file": b.name, "reason": (b.metadata or {}).get("reason", ""), "at": b.last_modified.isoformat()}
+                for b in blobs().get_container_client(REJECTED).list_blobs(include=["metadata"])]
+    rejected.sort(key=lambda r: r["at"], reverse=True)
+    body = {"rejected_count": len(rejected), "rejected": rejected[:10],
+            "waiting": queue_length(QUEUE_NAME), "poison": queue_length(POISON_NAME),
+            "checked_at": datetime.now(timezone.utc).isoformat()}
+    return func.HttpResponse(json.dumps(body), mimetype="application/json")
