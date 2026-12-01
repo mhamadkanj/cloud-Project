@@ -1,0 +1,59 @@
+# CD: after CI succeeds on main, deploy the new API image to Azure Container Apps.
+#   1. log in to Azure with OIDC (short-lived GitHub token, no password stored)
+#   2. tell ca-carbonsched to run the image tagged with this commit
+#   3. wait until GET /version answers with this commit
+# GitHub secrets hold only identifiers: AZURE_CLIENT_ID, AZURE_TENANT_ID, AZURE_SUBSCRIPTION_ID.
+name: CD
+
+on:
+  workflow_run:
+    workflows: [CI]          # runs when the CI workflow finishes...
+    types: [completed]
+    branches: [main]         # ...on main only
+  workflow_dispatch:         # manual run (redeploys the current commit of main)
+
+permissions:
+  id-token: write            # lets the job ask GitHub for an OIDC token
+  contents: read
+
+env:
+  RESOURCE_GROUP: rg-projet-carbonsched
+  APP_NAME: ca-carbonsched
+
+jobs:
+  deploy:
+    name: Deploy API to Azure
+    # only if CI passed (a red CI never reaches Azure)
+    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Image to deploy (tag = commit tested by CI)
+        run: |
+          SHA="${{ github.event.workflow_run.head_sha || github.sha }}"
+          echo "SHA=$SHA" >> "$GITHUB_ENV"
+          echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY,,}/api:$SHA" >> "$GITHUB_ENV"
+
+      - name: Log in to Azure (OIDC, no secret)
+        uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Update the container app (new revision)
+        run: |
+          az extension add --name containerapp --upgrade --only-show-errors
+          az containerapp update -n "$APP_NAME" -g "$RESOURCE_GROUP" --image "$IMAGE" \
+            --query "properties.latestRevisionName" -o tsv
+
+      - name: Check that /version shows this commit
+        run: |
+          FQDN=$(az containerapp show -n "$APP_NAME" -g "$RESOURCE_GROUP" \
+            --query "properties.configuration.ingress.fqdn" -o tsv)
+          for i in $(seq 1 20); do
+            BODY=$(curl -s --max-time 30 "https://$FQDN/version" || true)
+            echo "try $i: $BODY"
+            if echo "$BODY" | grep -q "$SHA"; then echo "Deployed $SHA"; exit 0; fi
+            sleep 15
+          done
+          echo "/version never showed $SHA"; exit 1
