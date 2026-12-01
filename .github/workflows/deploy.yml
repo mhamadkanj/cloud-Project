@@ -18,7 +18,7 @@ permissions:
 
 env:
   RESOURCE_GROUP: rg-projet-carbonsched
-  APP_NAME: ca-carbonsched
+  APP_NAME: ca-carbonsched-api
 
 jobs:
   deploy:
@@ -46,7 +46,7 @@ jobs:
           az containerapp update -n "$APP_NAME" -g "$RESOURCE_GROUP" --image "$IMAGE" \
             --query "properties.latestRevisionName" -o tsv
 
-      - name: Check that /version shows this commit
+      - name: Check that /version shows this commitls .github\workflows
         run: |
           FQDN=$(az containerapp show -n "$APP_NAME" -g "$RESOURCE_GROUP" \
             --query "properties.configuration.ingress.fqdn" -o tsv)
